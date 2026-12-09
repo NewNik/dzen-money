@@ -1,4 +1,5 @@
 // Запросы и ответы POST /v8/diff/. Сам HTTP-вызов — в слое Apps Script.
+import type { ZenTag } from '../tg/category';
 import type { ZenDiffRequest, ZenTransaction } from '../types';
 import type { ExistingTxn } from './dedup';
 import { tagKey } from './rules';
@@ -22,7 +23,7 @@ interface RawDiff {
   user?: { id: number; parent: number | null }[];
   instrument?: { id: number; shortTitle: string }[];
   account?: { id: string; archive?: boolean }[];
-  tag?: { id: string; title: string }[];
+  tag?: ZenTag[];
   transaction?: ExistingTxn[];
 }
 
@@ -51,6 +52,19 @@ export const readTransactions = (resp: unknown): ExistingTxn[] => (resp as RawDi
 /** Те же операции целиком — для повторной отправки с правкой (сверка с чеками). */
 export const readFullTransactions = (resp: unknown): ZenTransaction[] =>
   ((resp as { transaction?: ZenTransaction[] }).transaction ?? []);
+
+/** Категории целиком (с группами) — для кнопок Telegram. */
+export const readTags = (resp: unknown): ZenTag[] => (resp as RawDiff).tag ?? [];
+
+/**
+ * Запрос на чтение недавнего: всё, что менялось за `days` дней, плюс справочники.
+ * В разы меньше полной выгрузки; операции старше окна в ответ не попадают.
+ */
+export const recentFetchRequest = (now: number, days: number): ZenDiffRequest => ({
+  currentClientTimestamp: now,
+  serverTimestamp: now - days * 86_400,
+  forceFetch: ['user', 'instrument', 'account', 'tag'],
+});
 
 /** Запрос на запись. Поля deletion нет и не будет: удалять из Дзен-мани скрипт не должен. */
 export function writeRequest(serverTimestamp: number, txns: ZenTransaction[], now: number): ZenDiffRequest {

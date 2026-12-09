@@ -1,4 +1,5 @@
 // Тонкий слой Apps Script: Gmail, метки, таймер, HTTP. Вся логика — в core.
+// Telegram-бот (смена категории) — bot.ts.
 // Режим задаёт свойство скрипта MODE: по умолчанию dry-run (ничего не пишет), `write` — запись в Дзен-мани.
 import { anonymizeHtml } from '../core/banks/vcb/anonymize';
 import { topAuthResultsHeader } from '../core/auth';
@@ -12,7 +13,8 @@ import {
   processReceiptEmail,
   VCB_SENDER,
 } from '../core/pipeline';
-import type { ParsedBankTxn, ZenDiffRequest } from '../core/types';
+import { editKeyboard } from '../core/tg/category';
+import type { ParsedBankTxn } from '../core/types';
 import { grabEvidence, reconcile, type Evidence } from '../core/zen/evidence';
 import {
   fullFetchRequest,
@@ -21,8 +23,8 @@ import {
   readMeta,
   readTransactions,
   writeRequest,
-  ZEN_DIFF_URL,
 } from '../core/zen/diff';
+import { isWriteMode, tgSend, zenDiff } from './http';
 import { formatDecision, planMessages } from '../core/zen/plan';
 import { canonFromRules, canonKeys, dynamicRules, formatDynamicRule } from '../core/zen/dynamic-rules';
 import { compileRules, findRule, type CompiledRule, type Rule } from '../core/zen/rules';
@@ -34,12 +36,13 @@ import {
   fmtAmount,
   receiptLine,
   throttle,
-  truncate,
   txnLine,
   type DayStats,
   type EventKind,
   type MsgEvent,
 } from '../core/notify';
+
+export { tgPoll } from './bot';
 
 const L = {
   inbox: 'zen/inbox',
@@ -129,29 +132,6 @@ function loadRules(
 
 // --- Telegram ---
 
-/** Отправить сообщение. Без TG_TOKEN / TG_CHAT_ID — тихо пропустить. Сбой Telegram не ломает запуск. */
-function tgSend(props: GoogleAppsScript.Properties.Properties, text: string): boolean {
-  const token = props.getProperty('TG_TOKEN');
-  const chat = props.getProperty('TG_CHAT_ID');
-  if (!token || !chat) return false;
-  try {
-    const r = UrlFetchApp.fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: 'post',
-      contentType: 'application/json',
-      payload: JSON.stringify({ chat_id: chat, text: truncate(text), disable_web_page_preview: true }),
-      muteHttpExceptions: true,
-    });
-    if (r.getResponseCode() !== 200) {
-      console.error(`Telegram: HTTP ${r.getResponseCode()} ${r.getContentText().slice(0, 200)}`);
-      return false;
-    }
-    return true;
-  } catch (e) {
-    console.error(`Telegram: ${e instanceof Error ? e.message : String(e)}`);
-    return false;
-  }
-}
-
 /** Системные проблемы с антиспамом: одна и та же — не чаще раза в 6 часов. */
 function throttled(props: GoogleAppsScript.Properties.Properties, items: { key: string; text: string }[]): string[] {
   let state = JSON.parse(props.getProperty('ALERTS') ?? '{}') as Record<string, number>;
@@ -170,25 +150,6 @@ function throttled(props: GoogleAppsScript.Properties.Properties, items: { key: 
 const learnEnabled = (props: GoogleAppsScript.Properties.Properties): boolean =>
   (props.getProperty('LEARN') ?? '').trim().toLowerCase() !== 'off';
 
-const isWriteMode = (props: GoogleAppsScript.Properties.Properties): boolean =>
-  (props.getProperty('MODE') ?? '').trim().toLowerCase() === 'write';
-
-/** POST /v8/diff/. Ответ не 200 — исключение. */
-function zenDiff(token: string, body: ZenDiffRequest): unknown {
-  if ('deletion' in body) throw new Error('deletion в Дзен-мани не отправляем');
-  const r = UrlFetchApp.fetch(ZEN_DIFF_URL, {
-    method: 'post',
-    contentType: 'application/json',
-    headers: { Authorization: 'Bearer ' + token },
-    payload: JSON.stringify(body),
-    muteHttpExceptions: true,
-  });
-  const code = r.getResponseCode();
-  if (code === 401) throw new Error('Дзен-мани: 401 — токен ZEN_TOKEN недействителен');
-  if (code !== 200) throw new Error(`Дзен-мани: HTTP ${code} ${r.getContentText().slice(0, 200)}`);
-  return JSON.parse(r.getContentText());
-}
-
 interface Msg {
   thread: number;
   id: string;
@@ -199,6 +160,8 @@ interface Msg {
   reason?: string;
   /** Операция создана в этом запуске (а не «уже была»). */
   created?: boolean;
+  /** id основной операции в Дзен-мани — для кнопки смены категории. */
+  zenId?: string;
 }
 
 interface RMsg {
@@ -323,6 +286,7 @@ function syncToZen(
     if (remembered) console.log(`${tag} msg=${p.msgId} категория по динамическому правилу (${used.rule.field === 'details' ? 'назначение платежа' : 'получатель'})`);
     m.line = txnLine(m.txn!, category && remembered ? `${category} (по вашим правкам)` : category);
     m.reason = p.reason;
+    m.zenId = main?.id;
     m.result =
       p.status === 'done' ? 'done'
       : p.status === 'duplicate' ? 'duplicate'
@@ -542,7 +506,9 @@ export function run(): void {
 
     const notifyAll = (props.getProperty('TG_NOTIFY') ?? 'all').trim().toLowerCase() !== 'problems';
     const text = buildRunMessage(events, throttled(props, sys), notifyAll);
-    if (text) tgSend(props, text);
+    // Кнопки «✏️» — под записанными в этом запуске операциями (только если записи показаны в сообщении).
+    const editable = notifyAll ? msgs.filter((m) => m.result === 'done' && m.created && m.zenId && m.txn).map((m) => ({ zenId: m.zenId!, txn: m.txn! })) : [];
+    if (text) tgSend(props, text, editKeyboard(editable));
   } finally {
     lock.releaseLock();
   }
@@ -598,13 +564,14 @@ export function install(): void {
   uninstall();
   ScriptApp.newTrigger('run').timeBased().everyMinutes(5).create();
   ScriptApp.newTrigger('dailySummary').timeBased().atHour(21).everyDays(1).inTimezone(TZ).create();
-  console.log('Метки созданы, таймеры установлены: run — каждые 5 минут, dailySummary — в 21:00 (Вьетнам).');
+  ScriptApp.newTrigger('tgPoll').timeBased().everyMinutes(1).create();
+  console.log('Метки созданы, таймеры установлены: run — каждые 5 минут, dailySummary — в 21:00 (Вьетнам), tgPoll — каждую минуту.');
 }
 
 /** Удаляет таймеры. */
 export function uninstall(): void {
   for (const t of ScriptApp.getProjectTriggers()) {
-    if (t.getHandlerFunction() === 'run' || t.getHandlerFunction() === 'dailySummary') ScriptApp.deleteTrigger(t);
+    if (['run', 'dailySummary', 'tgPoll'].includes(t.getHandlerFunction())) ScriptApp.deleteTrigger(t);
   }
 }
 
@@ -644,7 +611,10 @@ export function tgSetup(): void {
   }
   props.setProperty('TG_CHAT_ID', String(chat.id));
   console.log(`TG_CHAT_ID = ${chat.id} (${chat.type}) сохранён.`);
-  tgSend(props, '✅ dzen-money подключён. Сюда будут приходить записи, проблемы и сводка в 21:00.');
+  // Старые сообщения боту — не команды: бот начнёт со следующего.
+  const last = (JSON.parse(r.getContentText()) as { result?: { update_id: number }[] }).result?.pop();
+  if (last) props.setProperty('TG_OFFSET', String(last.update_id + 1));
+  tgSend(props, '✅ dzen-money подключён. Сюда будут приходить записи, проблемы и сводка в 21:00. Сменить категорию — кнопка ✏️ под записью или /last.');
 }
 
 /**

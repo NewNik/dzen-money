@@ -29,6 +29,7 @@ var ZenApp = (() => {
     install: () => install,
     run: () => run,
     showLearned: () => showLearned,
+    tgPoll: () => tgPoll,
     tgSetup: () => tgSetup,
     uninstall: () => uninstall
   });
@@ -408,6 +409,121 @@ var ZenApp = (() => {
     return `parsed msg=${id} order=${t.orderNumber} ${t.occurredAtLocal} ${t.amount} ${t.currency} fee=${t.feeAmount} kind=${t.kind} debit=${maskAccount(t.debitAccount)} credit=${maskAccount(t.creditAccount)} (${authStr(t.auth)})`;
   }
 
+  // src/core/notify.ts
+  var fmtAmount = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+  var fmtDay = (iso) => `${iso.slice(8, 10)}.${iso.slice(5, 7)}`;
+  function txnLine(t, category) {
+    const sign = t.kind === "income" ? "+" : t.kind === "transfer" ? "⇄ " : "−";
+    const acc = t.kind === "income" ? maskAccount(t.creditAccount) : t.kind === "transfer" ? `${maskAccount(t.debitAccount)} → ${maskAccount(t.creditAccount)}` : maskAccount(t.debitAccount);
+    const fee = t.feeAmount > 0 ? ` (+ комиссия ${fmtAmount(t.feeAmount)})` : "";
+    return [`${fmtDay(t.dateLocal)} ${sign}${fmtAmount(t.amount)} ${t.currency}${fee}`, category ?? "без категории", acc].join(" · ");
+  }
+  function receiptLine(e, category) {
+    const src = e.source.charAt(0).toUpperCase() + e.source.slice(1);
+    return [`чек ${src} ${fmtDay(e.dateLocal)}`, `${fmtAmount(e.amount)} ${e.currency}`, category, e.note].filter(Boolean).join(" · ");
+  }
+  var gmailLink = (msgId) => `https://mail.google.com/mail/u/0/#all/${msgId}`;
+  var ICON = {
+    written: "✅",
+    dryrun: "🧪",
+    duplicate: "👯",
+    unparsed: "❓",
+    quarantine: "🚫",
+    error: "❌",
+    receipt: "🧾",
+    receiptHint: "💡",
+    receiptUnmatched: "🕳",
+    receiptAmbiguous: "❓"
+  };
+  var TITLE = {
+    written: "записано",
+    dryrun: "dry-run, не записано",
+    duplicate: "похоже на ручной ввод — не записано",
+    unparsed: "не разобрано",
+    quarantine: "карантин",
+    error: "ошибка",
+    receipt: "подтверждено чеком",
+    receiptHint: "чек совпал с ручной операцией — не правлю",
+    receiptUnmatched: "операция для чека не найдена",
+    receiptAmbiguous: "несколько операций с такой суммой — не угадываю"
+  };
+  var PROBLEMS = /* @__PURE__ */ new Set(["duplicate", "unparsed", "quarantine", "error", "receiptAmbiguous"]);
+  function buildRunMessage(events, system, notifyAll) {
+    const shown = events.filter((e) => notifyAll || PROBLEMS.has(e.kind));
+    if (!shown.length && !system.length) return null;
+    const bad = system.length > 0 || shown.some((e) => PROBLEMS.has(e.kind));
+    const out = [bad ? "⚠️ Дзен-мани: нужно внимание" : "Дзен-мани"];
+    for (const s of system) out.push(`❗ ${s}`);
+    for (const e of shown) {
+      const parts = [`${ICON[e.kind]} ${e.line ?? TITLE[e.kind]}`];
+      if (e.line && e.kind !== "written") parts.push(`   ${TITLE[e.kind]}`);
+      if (e.reason) parts.push(`   ${e.reason}`);
+      if (PROBLEMS.has(e.kind)) parts.push(`   ${gmailLink(e.msgId)}`);
+      out.push(parts.join("\n"));
+    }
+    return truncate(out.join("\n"));
+  }
+  var truncate = (s, max = 4e3) => s.length <= max ? s : s.slice(0, max - 20) + "\n… (обрезано)";
+  var emptyDay = () => ({
+    written: 0,
+    dryrun: 0,
+    duplicate: 0,
+    unparsed: 0,
+    quarantine: 0,
+    error: 0,
+    receipt: 0,
+    receiptHint: 0,
+    receiptUnmatched: 0,
+    receiptAmbiguous: 0,
+    outcome: {},
+    income: {}
+  });
+  var KEEP_DAYS = 14;
+  function addStats(stats, day, events, txns) {
+    const d = { ...emptyDay(), ...stats[day] };
+    for (const e of events) {
+      d[e.kind]++;
+      const t = txns.get(e.msgId);
+      if (e.kind !== "written" || !t) continue;
+      const add = (bucket) => bucket[t.currency] = (bucket[t.currency] ?? 0) + t.amount + t.feeAmount;
+      if (t.kind === "expense") add(d.outcome);
+      if (t.kind === "income") add(d.income);
+    }
+    const out = { ...stats, [day]: d };
+    for (const k of Object.keys(out).sort().slice(0, -KEEP_DAYS)) delete out[k];
+    return out;
+  }
+  var DAY_MS = 864e5;
+  var daysBetween = (fromIso, toIso) => Math.round((Date.parse(toIso) - Date.parse(fromIso)) / DAY_MS);
+  var sums = (b) => Object.entries(b).map(([cur, n]) => `${fmtAmount(n)} ${cur}`).join(", ");
+  function buildSummary(today2, d, waiting, lastBankDay, write) {
+    const s = d ?? emptyDay();
+    const out = [`📊 Дзен-мани · ${fmtDay(today2)}${write ? "" : " · режим dry-run"}`];
+    const spent = sums(s.outcome);
+    const got = sums(s.income);
+    out.push(`Записано операций: ${s.written}${spent ? ` · расходы ${spent}` : ""}${got ? ` · доходы ${got}` : ""}`);
+    if (s.dryrun) out.push(`dry-run (не записано): ${s.dryrun}`);
+    if (s.receipt) out.push(`Подтверждено чеками: ${s.receipt}`);
+    const probs = ["duplicate", "unparsed", "quarantine", "error"].filter((k) => s[k]).map((k) => `${TITLE[k]}: ${s[k]}`);
+    if (probs.length) out.push(`За день: ${probs.join("; ")}`);
+    const wait = Object.entries(waiting).filter(([, n]) => n > 0);
+    if (wait.length) out.push(`Ждут проверки в Gmail: ${wait.map(([l, n]) => `${l} — ${n}`).join(", ")} (после проверки снять ярлык)`);
+    if (!lastBankDay) out.push("⚠️ Писем от банка ещё не было.");
+    else {
+      const n = daysBetween(lastBankDay, today2);
+      if (n >= 3) out.push(`⚠️ Писем от банка не было ${n} дн. (последнее ${fmtDay(lastBankDay)}) — проверить фильтр и пересылку.`);
+    }
+    return truncate(out.join("\n"));
+  }
+  function throttle(state, key2, nowSec, hours = 6) {
+    const last = state[key2];
+    if (last !== void 0 && nowSec - last < hours * 3600) return { send: false, state };
+    const next = {};
+    for (const [k, t] of Object.entries(state)) if (nowSec - t < 7 * 86400) next[k] = t;
+    next[key2] = nowSec;
+    return { send: true, state: next };
+  }
+
   // src/core/zen/rules.ts
   function foldText(s) {
     return s.normalize("NFD").replace(/\p{M}/gu, "").replace(/[đĐ]/g, "d").toLowerCase().replace(/\s+/g, " ").trim();
@@ -498,8 +614,8 @@ var ZenApp = (() => {
     const updates = [];
     const used = /* @__PURE__ */ new Set();
     const outcomes = evidences.map((ev) => {
-      const mark = evidenceMarker(ev);
-      if ([...outCreates, ...alive].some((t) => (t.comment ?? "").includes(mark))) return { status: "already", ev };
+      const mark2 = evidenceMarker(ev);
+      if ([...outCreates, ...alive].some((t) => (t.comment ?? "").includes(mark2))) return { status: "already", ev };
       const tagId = ctx.tagsByTitle[tagKey(ev.tagTitle)];
       if (tagId === void 0) return { status: "no-tag", ev };
       const instrument = ctx.instruments[ev.currency];
@@ -516,7 +632,7 @@ var ZenApp = (() => {
         const txn = {
           ...op,
           tag: mayRetag ? [tagId] : op.tag,
-          comment: [op.comment, ev.note, mark].filter(Boolean).join(" "),
+          comment: [op.comment, ev.note, mark2].filter(Boolean).join(" "),
           ...target === "existing" ? { changed: ctx.now } : {}
         };
         used.add(op.id);
@@ -534,6 +650,192 @@ var ZenApp = (() => {
     });
     return { outcomes, creates: outCreates, updates };
   }
+
+  // src/core/tg/category.ts
+  var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  var UUID_RE = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
+  function packId(uuid) {
+    if (!UUID_RE.test(uuid)) return null;
+    const hex = uuid.replace(/-/g, "").toLowerCase();
+    let bits = "";
+    for (const h of hex) bits += parseInt(h, 16).toString(2).padStart(4, "0");
+    bits += "0000";
+    let out = "";
+    for (let i = 0; i < bits.length; i += 6) out += B64[parseInt(bits.slice(i, i + 6), 2)];
+    return out;
+  }
+  function unpackId(s) {
+    if (!/^[A-Za-z0-9_-]{22}$/.test(s)) return null;
+    let bits = "";
+    for (const c of s) bits += B64.indexOf(c).toString(2).padStart(6, "0");
+    if (!bits.endsWith("0000")) return null;
+    let hex = "";
+    for (let i = 0; i < 128; i += 4) hex += parseInt(bits.slice(i, i + 4), 2).toString(16);
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  function encodeAction(a) {
+    if (a.kind === "cancel") return "x";
+    const t = packId(a.txn);
+    if (!t) return null;
+    if (a.kind === "open") return "o" + t;
+    if (a.kind === "top") return "t" + t;
+    if (a.kind === "all") return "a" + t;
+    if (a.kind === "set" && a.tag === null) return "n" + t;
+    const second = packId(a.kind === "group" ? a.parent : a.tag);
+    return second ? (a.kind === "group" ? "g" : "s") + t + second : null;
+  }
+  function decodeAction(data) {
+    if (data === "x") return { kind: "cancel" };
+    const op = data[0];
+    const txn = unpackId(data.slice(1, 23));
+    if (!txn) return null;
+    const rest = data.slice(23);
+    if (op === "o" && !rest) return { kind: "open", txn };
+    if (op === "t" && !rest) return { kind: "top", txn };
+    if (op === "a" && !rest) return { kind: "all", txn };
+    if (op === "n" && !rest) return { kind: "set", txn, tag: null };
+    const second = unpackId(rest);
+    if (!second) return null;
+    if (op === "g") return { kind: "group", txn, parent: second };
+    if (op === "s") return { kind: "set", txn, tag: second };
+    return null;
+  }
+  var btn = (text, a) => {
+    const data = encodeAction(a);
+    return data ? { text, callback_data: data } : null;
+  };
+  var rows = (buttons, perRow) => {
+    const ok = buttons.filter((b) => b !== null);
+    const out = [];
+    for (let i = 0; i < ok.length; i += perRow) out.push(ok.slice(i, i + perRow));
+    return out;
+  };
+  var SIGN = (t) => t.kind === "income" ? "+" : "−";
+  var editButtonText = (t) => `✏️ ${fmtDay(t.dateLocal)} ${SIGN(t)}${fmtAmount(t.amount)} ${t.currency}`;
+  var MAX_EDIT_BUTTONS = 10;
+  function editKeyboard(items) {
+    const buttons = items.filter((i) => i.txn.kind === "expense" || i.txn.kind === "income").slice(0, MAX_EDIT_BUTTONS).map((i) => btn(editButtonText(i.txn), { kind: "open", txn: i.zenId }));
+    const kb = rows(buttons, 1);
+    return kb.length ? kb : null;
+  }
+  function direction(t) {
+    if (t.outcomeAccount !== t.incomeAccount && t.income > 0 && t.outcome > 0) return "transfer";
+    return t.income > 0 && t.outcome === 0 ? "income" : "expense";
+  }
+  var findById = (list, id) => list.find((x) => x.id.toLowerCase() === id.toLowerCase());
+  function visibleTags(tags, dir) {
+    return tags.filter((t) => dir === "income" ? t.showIncome !== false : t.showOutcome !== false);
+  }
+  function tagLabel(tag, tags) {
+    const p = tag.parent ? findById(tags, tag.parent) : void 0;
+    return p ? `${p.title.trim()} / ${tag.title.trim()}` : tag.title.trim();
+  }
+  function topTags(txns, dir, tags, limit = 8, window = 300) {
+    const allowed = new Map(visibleTags(tags, dir).map((t) => [t.id, t]));
+    const recent = txns.filter((t) => !t.deleted && t.tag?.length && direction(t) === dir).sort((a, b) => a.date === b.date ? b.created - a.created : a.date < b.date ? 1 : -1).slice(0, window);
+    const stat = /* @__PURE__ */ new Map();
+    recent.forEach((t, i) => {
+      const id = t.tag[0];
+      if (!allowed.has(id)) return;
+      const s = stat.get(id) ?? { n: 0, order: i };
+      s.n++;
+      stat.set(id, s);
+    });
+    return [...stat.entries()].sort(([, a], [, b]) => b.n - a.n || a.order - b.order).slice(0, limit).map(([id]) => allowed.get(id));
+  }
+  var byTitle = (a, b) => a.title.trim().localeCompare(b.title.trim(), "ru");
+  var mark = (t, current) => current && t.id.toLowerCase() === current.toLowerCase() ? "• " : "";
+  function topKeyboard(txnId, top, tags, current) {
+    return [
+      ...rows(top.map((t) => btn(mark(t, current) + tagLabel(t, tags), { kind: "set", txn: txnId, tag: t.id })), 2),
+      ...rows([btn("Все категории…", { kind: "all", txn: txnId }), btn("Без категории", { kind: "set", txn: txnId, tag: null })], 2),
+      ...rows([btn("Отмена", { kind: "cancel" })], 1)
+    ];
+  }
+  var MAX_TAG_BUTTONS = 96;
+  function allKeyboard(txnId, tags, dir, current) {
+    const vis = visibleTags(tags, dir);
+    const ids = new Set(vis.map((t) => t.id));
+    const roots = vis.filter((t) => !t.parent || !ids.has(t.parent)).sort(byTitle).slice(0, MAX_TAG_BUTTONS);
+    const hasKids = (t) => vis.some((c) => c.parent === t.id);
+    return [
+      ...rows(
+        roots.map(
+          (t) => hasKids(t) ? btn(`${mark(t, current)}${t.title.trim()} ›`, { kind: "group", txn: txnId, parent: t.id }) : btn(mark(t, current) + t.title.trim(), { kind: "set", txn: txnId, tag: t.id })
+        ),
+        2
+      ),
+      ...rows([btn("‹ Частые", { kind: "top", txn: txnId }), btn("Отмена", { kind: "cancel" })], 2)
+    ];
+  }
+  function groupKeyboard(txnId, parentId, tags, dir, current) {
+    const vis = visibleTags(tags, dir);
+    const parent = findById(vis, parentId);
+    if (!parent) return allKeyboard(txnId, tags, dir, current);
+    const kids = vis.filter((t) => t.parent === parent.id).sort(byTitle).slice(0, MAX_TAG_BUTTONS - 1);
+    return [
+      ...rows([btn(`${mark(parent, current)}${parent.title.trim()} (вся группа)`, { kind: "set", txn: txnId, tag: parent.id })], 1),
+      ...rows(kids.map((t) => btn(mark(t, current) + t.title.trim(), { kind: "set", txn: txnId, tag: t.id })), 2),
+      ...rows([btn("‹ Все категории", { kind: "all", txn: txnId }), btn("Отмена", { kind: "cancel" })], 2)
+    ];
+  }
+  function txnTitle(t, currency, tags) {
+    const dir = direction(t);
+    const amount = dir === "income" ? `+${fmtAmount(t.income)}` : `−${fmtAmount(t.outcome)}`;
+    const date = `${t.date.slice(8, 10)}.${t.date.slice(5, 7)}`;
+    const cur = t.tag?.[0] ? findById(tags, t.tag[0]) : void 0;
+    return `${date} ${amount} ${currency} · сейчас: ${cur ? tagLabel(cur, tags) : "без категории"}`;
+  }
+  function notEditable(t) {
+    if (t.deleted) return "операция удалена в Дзен-мани";
+    if (!isScriptOp(t)) return "операция внесена не скриптом — меняйте в приложении";
+    if (direction(t) === "transfer") return "перевод между своими счетами — без категории";
+    return null;
+  }
+  function applyTag(t, tagId, tags, now) {
+    const no = notEditable(t);
+    if (no) return { status: "refused", reason: no };
+    let tag = null;
+    if (tagId !== null) {
+      const found = findById(tags, tagId);
+      if (!found) return { status: "refused", reason: "такой категории больше нет" };
+      tag = found.id;
+    }
+    if ((t.tag?.[0] ?? null) === tag && (t.tag?.length ?? 0) <= 1) return { status: "same" };
+    return { status: "changed", txn: { ...t, tag: tag === null ? null : [tag], changed: now } };
+  }
+  function recentScriptOps(txns, n = 5) {
+    return txns.filter((t) => !t.deleted && isScriptOp(t) && direction(t) !== "transfer").sort((a, b) => b.created - a.created).slice(0, n);
+  }
+  function lastKeyboard(txns, currency) {
+    const kb = rows(
+      txns.map((t) => {
+        const dir = direction(t);
+        const amount = dir === "income" ? `+${fmtAmount(t.income)}` : `−${fmtAmount(t.outcome)}`;
+        return btn(`✏️ ${t.date.slice(8, 10)}.${t.date.slice(5, 7)} ${amount} ${currency(t)}`, { kind: "open", txn: t.id });
+      }),
+      1
+    );
+    return kb.length ? kb : null;
+  }
+  function parseUpdate(u) {
+    const r = u;
+    const cq = r.callback_query;
+    if (cq?.message?.chat && cq.data) {
+      return { type: "callback", queryId: cq.id, chatId: String(cq.message.chat.id), messageId: cq.message.message_id, data: cq.data };
+    }
+    const text = r.message?.text?.trim();
+    if (r.message?.chat && text?.startsWith("/")) {
+      return { type: "command", chatId: String(r.message.chat.id), command: text.split(/\s+/)[0].split("@")[0].toLowerCase() };
+    }
+    return null;
+  }
+  var HELP = [
+    "Смена категории операций, записанных скриптом:",
+    "• кнопка ✏️ под сообщением о записи;",
+    "• /last — последние 5 операций с кнопками.",
+    "Правка через бота — как правка в приложении: следующие такие же операции получат ту же категорию."
+  ].join("\n");
 
   // src/core/zen/diff.ts
   var ZEN_DIFF_URL = "https://api.zenmoney.ru/v8/diff/";
@@ -556,12 +858,65 @@ var ZenApp = (() => {
   }
   var readTransactions = (resp) => resp.transaction ?? [];
   var readFullTransactions = (resp) => resp.transaction ?? [];
+  var readTags = (resp) => resp.tag ?? [];
+  var recentFetchRequest = (now, days) => ({
+    currentClientTimestamp: now,
+    serverTimestamp: now - days * 86400,
+    forceFetch: ["user", "instrument", "account", "tag"]
+  });
   function writeRequest(serverTimestamp, txns, now) {
     return { currentClientTimestamp: now, serverTimestamp, transaction: txns };
   }
   function missingAfterWrite(resp, ids) {
     const got = new Set(readTransactions(resp).filter((t) => !t.deleted).map((t) => t.id));
     return ids.filter((id) => !got.has(id));
+  }
+
+  // src/gas/http.ts
+  var isWriteMode = (props) => (props.getProperty("MODE") ?? "").trim().toLowerCase() === "write";
+  function zenDiff(token, body) {
+    if ("deletion" in body) throw new Error("deletion в Дзен-мани не отправляем");
+    const r = UrlFetchApp.fetch(ZEN_DIFF_URL, {
+      method: "post",
+      contentType: "application/json",
+      headers: { Authorization: "Bearer " + token },
+      payload: JSON.stringify(body),
+      muteHttpExceptions: true
+    });
+    const code = r.getResponseCode();
+    if (code === 401) throw new Error("Дзен-мани: 401 — токен ZEN_TOKEN недействителен");
+    if (code !== 200) throw new Error(`Дзен-мани: HTTP ${code} ${r.getContentText().slice(0, 200)}`);
+    return JSON.parse(r.getContentText());
+  }
+  function tgCall(props, method, payload) {
+    const token = props.getProperty("TG_TOKEN");
+    if (!token) return null;
+    try {
+      const r = UrlFetchApp.fetch(`https://api.telegram.org/bot${token}/${method}`, {
+        method: "post",
+        contentType: "application/json",
+        payload: JSON.stringify(payload),
+        muteHttpExceptions: true
+      });
+      if (r.getResponseCode() !== 200) {
+        console.error(`Telegram ${method}: HTTP ${r.getResponseCode()} ${r.getContentText().slice(0, 200)}`);
+        return null;
+      }
+      return JSON.parse(r.getContentText()).result ?? null;
+    } catch (e) {
+      console.error(`Telegram ${method}: ${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    }
+  }
+  function tgSend(props, text, keyboard) {
+    const chat = props.getProperty("TG_CHAT_ID");
+    if (!chat) return false;
+    return tgCall(props, "sendMessage", {
+      chat_id: chat,
+      text: truncate(text),
+      disable_web_page_preview: true,
+      ...keyboard ? { reply_markup: { inline_keyboard: keyboard } } : {}
+    }) !== null;
   }
 
   // src/core/uuid.ts
@@ -968,10 +1323,10 @@ var ZenApp = (() => {
       if (t.outcomeAccount !== t.incomeAccount || !ownAccounts.has(t.outcomeAccount)) continue;
       const tagId = t.tag?.[0];
       if (!tagId) continue;
-      const direction = t.outcome > 0 ? "expense" : "income";
+      const direction2 = t.outcome > 0 ? "expense" : "income";
       for (const f of FEATURES) {
         const key2 = featureKey(f, f.fromZen(t), canon);
-        if (key2) out.push({ direction, feature: f.id, key: key2, tagId, date: t.date, created: t.created });
+        if (key2) out.push({ direction: direction2, feature: f.id, key: key2, tagId, date: t.date, created: t.created });
       }
     }
     return out;
@@ -1237,119 +1592,166 @@ var ZenApp = (() => {
     }
   ];
 
-  // src/core/notify.ts
-  var fmtAmount = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
-  var fmtDay = (iso) => `${iso.slice(8, 10)}.${iso.slice(5, 7)}`;
-  function txnLine(t, category) {
-    const sign = t.kind === "income" ? "+" : t.kind === "transfer" ? "⇄ " : "−";
-    const acc = t.kind === "income" ? maskAccount(t.creditAccount) : t.kind === "transfer" ? `${maskAccount(t.debitAccount)} → ${maskAccount(t.creditAccount)}` : maskAccount(t.debitAccount);
-    const fee = t.feeAmount > 0 ? ` (+ комиссия ${fmtAmount(t.feeAmount)})` : "";
-    return [`${fmtDay(t.dateLocal)} ${sign}${fmtAmount(t.amount)} ${t.currency}${fee}`, category ?? "без категории", acc].join(" · ");
+  // src/gas/bot.ts
+  var RECENT_DAYS = 30;
+  function loadZen(token, txnId) {
+    const now = Math.floor(Date.now() / 1e3);
+    let resp = zenDiff(token, recentFetchRequest(now, RECENT_DAYS));
+    let txns = readFullTransactions(resp);
+    if (txnId && !findById(txns, txnId)) {
+      resp = zenDiff(token, fullFetchRequest(now));
+      txns = readFullTransactions(resp);
+    }
+    const meta = readMeta(resp);
+    const codes = new Map(Object.entries(meta.instruments).map(([code, id]) => [id, code]));
+    return {
+      meta,
+      tags: readTags(resp),
+      txns,
+      txn: txnId ? findById(txns, txnId) : void 0,
+      currency: (t) => codes.get(direction(t) === "income" ? t.incomeInstrument : t.outcomeInstrument) ?? ""
+    };
   }
-  function receiptLine(e, category) {
-    const src = e.source.charAt(0).toUpperCase() + e.source.slice(1);
-    return [`чек ${src} ${fmtDay(e.dateLocal)}`, `${fmtAmount(e.amount)} ${e.currency}`, category, e.note].filter(Boolean).join(" · ");
-  }
-  var gmailLink = (msgId) => `https://mail.google.com/mail/u/0/#all/${msgId}`;
-  var ICON = {
-    written: "✅",
-    dryrun: "🧪",
-    duplicate: "👯",
-    unparsed: "❓",
-    quarantine: "🚫",
-    error: "❌",
-    receipt: "🧾",
-    receiptHint: "💡",
-    receiptUnmatched: "🕳",
-    receiptAmbiguous: "❓"
+  var answer = (props, queryId, text) => {
+    tgCall(props, "answerCallbackQuery", { callback_query_id: queryId, ...text ? { text } : {} });
   };
-  var TITLE = {
-    written: "записано",
-    dryrun: "dry-run, не записано",
-    duplicate: "похоже на ручной ввод — не записано",
-    unparsed: "не разобрано",
-    quarantine: "карантин",
-    error: "ошибка",
-    receipt: "подтверждено чеком",
-    receiptHint: "чек совпал с ручной операцией — не правлю",
-    receiptUnmatched: "операция для чека не найдена",
-    receiptAmbiguous: "несколько операций с такой суммой — не угадываю"
+  var editText = (props, chatId, messageId, text, keyboard) => {
+    tgCall(props, "editMessageText", {
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      ...keyboard ? { reply_markup: { inline_keyboard: keyboard } } : {}
+    });
   };
-  var PROBLEMS = /* @__PURE__ */ new Set(["duplicate", "unparsed", "quarantine", "error", "receiptAmbiguous"]);
-  function buildRunMessage(events, system, notifyAll) {
-    const shown = events.filter((e) => notifyAll || PROBLEMS.has(e.kind));
-    if (!shown.length && !system.length) return null;
-    const bad = system.length > 0 || shown.some((e) => PROBLEMS.has(e.kind));
-    const out = [bad ? "⚠️ Дзен-мани: нужно внимание" : "Дзен-мани"];
-    for (const s of system) out.push(`❗ ${s}`);
-    for (const e of shown) {
-      const parts = [`${ICON[e.kind]} ${e.line ?? TITLE[e.kind]}`];
-      if (e.line && e.kind !== "written") parts.push(`   ${TITLE[e.kind]}`);
-      if (e.reason) parts.push(`   ${e.reason}`);
-      if (PROBLEMS.has(e.kind)) parts.push(`   ${gmailLink(e.msgId)}`);
-      out.push(parts.join("\n"));
+  var editKeyboard2 = (props, chatId, messageId, keyboard) => {
+    tgCall(props, "editMessageReplyMarkup", { chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: keyboard } });
+  };
+  function handleCommand(props, token, command) {
+    if (command !== "/last") {
+      tgSend(props, HELP);
+      return;
     }
-    return truncate(out.join("\n"));
-  }
-  var truncate = (s, max = 4e3) => s.length <= max ? s : s.slice(0, max - 20) + "\n… (обрезано)";
-  var emptyDay = () => ({
-    written: 0,
-    dryrun: 0,
-    duplicate: 0,
-    unparsed: 0,
-    quarantine: 0,
-    error: 0,
-    receipt: 0,
-    receiptHint: 0,
-    receiptUnmatched: 0,
-    receiptAmbiguous: 0,
-    outcome: {},
-    income: {}
-  });
-  var KEEP_DAYS = 14;
-  function addStats(stats, day, events, txns) {
-    const d = { ...emptyDay(), ...stats[day] };
-    for (const e of events) {
-      d[e.kind]++;
-      const t = txns.get(e.msgId);
-      if (e.kind !== "written" || !t) continue;
-      const add = (bucket) => bucket[t.currency] = (bucket[t.currency] ?? 0) + t.amount + t.feeAmount;
-      if (t.kind === "expense") add(d.outcome);
-      if (t.kind === "income") add(d.income);
+    const z = loadZen(token);
+    const ops = recentScriptOps(z.txns);
+    if (!ops.length) {
+      tgSend(props, `За ${RECENT_DAYS} дн. операций скрипта не найдено.`);
+      return;
     }
-    const out = { ...stats, [day]: d };
-    for (const k of Object.keys(out).sort().slice(0, -KEEP_DAYS)) delete out[k];
-    return out;
+    const lines = ops.map((t, i) => `${i + 1}. ${txnTitle(t, z.currency(t), z.tags)}`);
+    tgSend(props, ["Последние операции скрипта:", ...lines].join("\n"), lastKeyboard(ops, z.currency));
   }
-  var DAY_MS = 864e5;
-  var daysBetween = (fromIso, toIso) => Math.round((Date.parse(toIso) - Date.parse(fromIso)) / DAY_MS);
-  var sums = (b) => Object.entries(b).map(([cur, n]) => `${fmtAmount(n)} ${cur}`).join(", ");
-  function buildSummary(today2, d, waiting, lastBankDay, write) {
-    const s = d ?? emptyDay();
-    const out = [`📊 Дзен-мани · ${fmtDay(today2)}${write ? "" : " · режим dry-run"}`];
-    const spent = sums(s.outcome);
-    const got = sums(s.income);
-    out.push(`Записано операций: ${s.written}${spent ? ` · расходы ${spent}` : ""}${got ? ` · доходы ${got}` : ""}`);
-    if (s.dryrun) out.push(`dry-run (не записано): ${s.dryrun}`);
-    if (s.receipt) out.push(`Подтверждено чеками: ${s.receipt}`);
-    const probs = ["duplicate", "unparsed", "quarantine", "error"].filter((k) => s[k]).map((k) => `${TITLE[k]}: ${s[k]}`);
-    if (probs.length) out.push(`За день: ${probs.join("; ")}`);
-    const wait = Object.entries(waiting).filter(([, n]) => n > 0);
-    if (wait.length) out.push(`Ждут проверки в Gmail: ${wait.map(([l, n]) => `${l} — ${n}`).join(", ")} (после проверки снять ярлык)`);
-    if (!lastBankDay) out.push("⚠️ Писем от банка ещё не было.");
-    else {
-      const n = daysBetween(lastBankDay, today2);
-      if (n >= 3) out.push(`⚠️ Писем от банка не было ${n} дн. (последнее ${fmtDay(lastBankDay)}) — проверить фильтр и пересылку.`);
+  function handleCallback(props, token, q) {
+    const a = decodeAction(q.data);
+    if (!a) {
+      answer(props, q.queryId, "Кнопка устарела");
+      return;
     }
-    return truncate(out.join("\n"));
+    if (a.kind === "cancel") {
+      answer(props, q.queryId);
+      editText(props, q.chatId, q.messageId, "Категория не изменена.");
+      return;
+    }
+    const z = loadZen(token, a.txn);
+    const t = z.txn;
+    if (!t) {
+      answer(props, q.queryId, "Операция не найдена в Дзен-мани");
+      return;
+    }
+    const no = notEditable(t);
+    if (no) {
+      answer(props, q.queryId, no);
+      return;
+    }
+    const dir = direction(t);
+    const current = t.tag?.[0];
+    const top = () => topKeyboard(t.id, topTags(z.txns, dir, z.tags), z.tags, current);
+    const title = (x) => txnTitle(x, z.currency(x), z.tags);
+    switch (a.kind) {
+      case "open":
+        answer(props, q.queryId);
+        tgSend(props, `Категория для ${title(t)}`, top());
+        return;
+      case "top":
+        answer(props, q.queryId);
+        editKeyboard2(props, q.chatId, q.messageId, top());
+        return;
+      case "all":
+        answer(props, q.queryId);
+        editKeyboard2(props, q.chatId, q.messageId, allKeyboard(t.id, z.tags, dir, current));
+        return;
+      case "group":
+        answer(props, q.queryId);
+        editKeyboard2(props, q.chatId, q.messageId, groupKeyboard(t.id, a.parent, z.tags, dir, current));
+        return;
+      case "set":
+        break;
+    }
+    const now = Math.floor(Date.now() / 1e3);
+    const r = applyTag(t, a.tag, z.tags, now);
+    const chosen = a.tag ? findById(z.tags, a.tag) : void 0;
+    const name = chosen ? tagLabel(chosen, z.tags) : "без категории";
+    if (r.status === "refused") {
+      answer(props, q.queryId, r.reason);
+      return;
+    }
+    if (r.status === "same") {
+      answer(props, q.queryId, "Категория уже такая");
+      editText(props, q.chatId, q.messageId, `✅ ${title(t)}`);
+      return;
+    }
+    if (!isWriteMode(props)) {
+      console.log(`[bot] dry-run: операция ${t.id} → ${name}`);
+      answer(props, q.queryId, "dry-run: не записано");
+      editText(props, q.chatId, q.messageId, `🧪 dry-run, не записано: ${title(t)} → ${name}`);
+      return;
+    }
+    const resp = zenDiff(token, writeRequest(z.meta.serverTimestamp, [r.txn], now));
+    if (missingAfterWrite(resp, [r.txn.id]).length) {
+      console.error(`[bot] операция ${t.id}: Дзен-мани не подтвердил правку`);
+      answer(props, q.queryId, "Дзен-мани не подтвердил правку — попробуйте ещё раз");
+      return;
+    }
+    console.log(`[bot] операция ${t.id}: категория → ${name}`);
+    answer(props, q.queryId, "Готово");
+    editText(props, q.chatId, q.messageId, `✅ ${title(r.txn)}`);
   }
-  function throttle(state, key2, nowSec, hours = 6) {
-    const last = state[key2];
-    if (last !== void 0 && nowSec - last < hours * 3600) return { send: false, state };
-    const next = {};
-    for (const [k, t] of Object.entries(state)) if (nowSec - t < 7 * 86400) next[k] = t;
-    next[key2] = nowSec;
-    return { send: true, state: next };
+  function tgPoll() {
+    const props = PropertiesService.getScriptProperties();
+    const chat = props.getProperty("TG_CHAT_ID");
+    if (!props.getProperty("TG_TOKEN") || !chat) return;
+    const offset = Number(props.getProperty("TG_OFFSET") ?? "0");
+    const updates = tgCall(props, "getUpdates", { offset, timeout: 0, allowed_updates: ["message", "callback_query"] });
+    if (!updates?.length) return;
+    const lock = LockService.getScriptLock();
+    if (!lock.tryLock(3e4)) return;
+    try {
+      if (Number(props.getProperty("TG_OFFSET") ?? "0") !== offset) return;
+      props.setProperty("TG_OFFSET", String(updates[updates.length - 1].update_id + 1));
+      const token = props.getProperty("ZEN_TOKEN");
+      for (const u of updates) {
+        const inc = parseUpdate(u);
+        if (!inc) continue;
+        if (inc.chatId !== chat) {
+          console.log(`[bot] чужой чат ${inc.chatId} — пропуск`);
+          if (inc.type === "callback") answer(props, inc.queryId, "Нет доступа");
+          continue;
+        }
+        try {
+          if (!token) {
+            if (inc.type === "callback") answer(props, inc.queryId, "Не задано свойство ZEN_TOKEN");
+            continue;
+          }
+          if (inc.type === "command") handleCommand(props, token, inc.command);
+          else handleCallback(props, token, inc);
+        } catch (e) {
+          const text = e instanceof Error ? e.message : String(e);
+          console.error(`[bot] ${e instanceof Error ? e.stack : text}`);
+          if (inc.type === "callback") answer(props, inc.queryId, `Ошибка: ${text.slice(0, 150)}`);
+        }
+      }
+    } finally {
+      lock.releaseLock();
+    }
   }
 
   // src/gas/main.ts
@@ -1423,27 +1825,6 @@ var ZenApp = (() => {
     const learned = dynamic ? dynamic([...personal.rules, ...builtin.rules]) : [];
     return { rules: [...personal.rules, ...learned, ...builtin.rules], errors: all };
   }
-  function tgSend(props, text) {
-    const token = props.getProperty("TG_TOKEN");
-    const chat = props.getProperty("TG_CHAT_ID");
-    if (!token || !chat) return false;
-    try {
-      const r = UrlFetchApp.fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-        method: "post",
-        contentType: "application/json",
-        payload: JSON.stringify({ chat_id: chat, text: truncate(text), disable_web_page_preview: true }),
-        muteHttpExceptions: true
-      });
-      if (r.getResponseCode() !== 200) {
-        console.error(`Telegram: HTTP ${r.getResponseCode()} ${r.getContentText().slice(0, 200)}`);
-        return false;
-      }
-      return true;
-    } catch (e) {
-      console.error(`Telegram: ${e instanceof Error ? e.message : String(e)}`);
-      return false;
-    }
-  }
   function throttled(props, items) {
     let state = JSON.parse(props.getProperty("ALERTS") ?? "{}");
     const now = Math.floor(Date.now() / 1e3);
@@ -1457,21 +1838,6 @@ var ZenApp = (() => {
     return out;
   }
   var learnEnabled = (props) => (props.getProperty("LEARN") ?? "").trim().toLowerCase() !== "off";
-  var isWriteMode = (props) => (props.getProperty("MODE") ?? "").trim().toLowerCase() === "write";
-  function zenDiff(token, body) {
-    if ("deletion" in body) throw new Error("deletion в Дзен-мани не отправляем");
-    const r = UrlFetchApp.fetch(ZEN_DIFF_URL, {
-      method: "post",
-      contentType: "application/json",
-      headers: { Authorization: "Bearer " + token },
-      payload: JSON.stringify(body),
-      muteHttpExceptions: true
-    });
-    const code = r.getResponseCode();
-    if (code === 401) throw new Error("Дзен-мани: 401 — токен ZEN_TOKEN недействителен");
-    if (code !== 200) throw new Error(`Дзен-мани: HTTP ${code} ${r.getContentText().slice(0, 200)}`);
-    return JSON.parse(r.getContentText());
-  }
   function syncToZen(pending, accounts, token, write, tag, redo, sys, receipts) {
     const now = Math.floor(Date.now() / 1e3);
     const full = zenDiff(token, fullFetchRequest(now));
@@ -1564,6 +1930,7 @@ var ZenApp = (() => {
       if (remembered) console.log(`${tag} msg=${p.msgId} категория по динамическому правилу (${used.rule.field === "details" ? "назначение платежа" : "получатель"})`);
       m.line = txnLine(m.txn, category && remembered ? `${category} (по вашим правкам)` : category);
       m.reason = p.reason;
+      m.zenId = main?.id;
       m.result = p.status === "done" ? "done" : p.status === "duplicate" ? "duplicate" : p.status === "unmapped" ? "unparsed" : write ? null : "dryrun";
     }
     const toCreate = creatable;
@@ -1754,7 +2121,8 @@ var ZenApp = (() => {
       if (msgs.some((m) => m.result !== "quarantine")) props.setProperty("LAST_BANK_DAY", day);
       const notifyAll = (props.getProperty("TG_NOTIFY") ?? "all").trim().toLowerCase() !== "problems";
       const text = buildRunMessage(events, throttled(props, sys), notifyAll);
-      if (text) tgSend(props, text);
+      const editable = notifyAll ? msgs.filter((m) => m.result === "done" && m.created && m.zenId && m.txn).map((m) => ({ zenId: m.zenId, txn: m.txn })) : [];
+      if (text) tgSend(props, text, editKeyboard(editable));
     } finally {
       lock.releaseLock();
     }
@@ -1804,11 +2172,12 @@ var ZenApp = (() => {
     uninstall();
     ScriptApp.newTrigger("run").timeBased().everyMinutes(5).create();
     ScriptApp.newTrigger("dailySummary").timeBased().atHour(21).everyDays(1).inTimezone(TZ).create();
-    console.log("Метки созданы, таймеры установлены: run — каждые 5 минут, dailySummary — в 21:00 (Вьетнам).");
+    ScriptApp.newTrigger("tgPoll").timeBased().everyMinutes(1).create();
+    console.log("Метки созданы, таймеры установлены: run — каждые 5 минут, dailySummary — в 21:00 (Вьетнам), tgPoll — каждую минуту.");
   }
   function uninstall() {
     for (const t of ScriptApp.getProjectTriggers()) {
-      if (t.getHandlerFunction() === "run" || t.getHandlerFunction() === "dailySummary") ScriptApp.deleteTrigger(t);
+      if (["run", "dailySummary", "tgPoll"].includes(t.getHandlerFunction())) ScriptApp.deleteTrigger(t);
     }
   }
   function dailySummary() {
@@ -1841,7 +2210,9 @@ var ZenApp = (() => {
     }
     props.setProperty("TG_CHAT_ID", String(chat.id));
     console.log(`TG_CHAT_ID = ${chat.id} (${chat.type}) сохранён.`);
-    tgSend(props, "✅ dzen-money подключён. Сюда будут приходить записи, проблемы и сводка в 21:00.");
+    const last = JSON.parse(r.getContentText()).result?.pop();
+    if (last) props.setProperty("TG_OFFSET", String(last.update_id + 1));
+    tgSend(props, "✅ dzen-money подключён. Сюда будут приходить записи, проблемы и сводка в 21:00. Сменить категорию — кнопка ✏️ под записью или /last.");
   }
   function dumpSample() {
     const thread = GmailApp.search("from:" + VCB_SENDER, 0, 1)[0];
@@ -1923,6 +2294,7 @@ function checkZen() { return ZenApp.checkZen(); }
 function showLearned() { return ZenApp.showLearned(); }
 function tgSetup() { return ZenApp.tgSetup(); }
 function dailySummary() { return ZenApp.dailySummary(); }
+function tgPoll() { return ZenApp.tgPoll(); }
 function install() { return ZenApp.install(); }
 function uninstall() { return ZenApp.uninstall(); }
 function dumpSample() { return ZenApp.dumpSample(); }
