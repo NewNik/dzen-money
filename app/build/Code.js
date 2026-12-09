@@ -279,6 +279,78 @@ var ZenApp = (() => {
   }
   var isTrusted = (a) => a.dkim && a.dmarc;
 
+  // src/core/zen/rules.ts
+  function foldText(s) {
+    return s.normalize("NFD").replace(/\p{M}/gu, "").replace(/[đĐ]/g, "d").toLowerCase().replace(/\s+/g, " ").trim();
+  }
+  var tagKey = (title) => title.trim().toLowerCase();
+  function compileRules(rules, tagsByTitle) {
+    const out = [];
+    const errors = [];
+    rules.forEach((rule, i) => {
+      const where = `правило ${i + 1} (${rule.match ?? "?"})`;
+      if (!rule || typeof rule.match !== "string" || !rule.match.trim() || typeof rule.tag !== "string" && rule.tag !== null) {
+        errors.push(`${where}: нужны поля match и tag`);
+        return;
+      }
+      const tagId = rule.tag === null ? null : tagsByTitle[tagKey(rule.tag)];
+      if (tagId === void 0) {
+        errors.push(`${where}: нет категории «${rule.tag}» в Дзен-мани`);
+        return;
+      }
+      let test;
+      const re = /^\/(.+)\/$/.exec(rule.match);
+      if (re) {
+        try {
+          const rx = new RegExp(re[1], "i");
+          test = (s) => rx.test(s);
+        } catch {
+          errors.push(`${where}: неверная регулярка`);
+          return;
+        }
+      } else {
+        const needle = foldText(rule.match);
+        test = (s) => s.includes(needle);
+      }
+      out.push({ rule, tagId, test });
+    });
+    return { rules: out, errors };
+  }
+  var BUSINESS = /(^| )(ho kinh doanh|hkd|cong ty|cty|ct cp|ctcp|tnhh|jsc|shop|store|mart|market|tiem|nha thuoc|nha hang|quan|food|cafe|coffee|momo|payoo|baokim|vnpay|evn|vms)( |$)|_/;
+  function looksLikePerson(name) {
+    const n = foldText(name ?? "");
+    return n !== "" && !BUSINESS.test(n);
+  }
+  function conditionsOk(rule, t) {
+    if (rule.amountMin !== void 0 && t.amount < rule.amountMin) return false;
+    if (rule.amountMax !== void 0 && t.amount >= rule.amountMax) return false;
+    if (rule.multipleOf !== void 0 && t.amount % rule.multipleOf !== 0) return false;
+    if (rule.person && !(t.kind === "expense" && looksLikePerson(t.beneficiaryName))) return false;
+    return true;
+  }
+  function findRule(t, rules) {
+    if (t.kind !== "expense" && t.kind !== "income") return void 0;
+    const payee = foldText((t.kind === "expense" ? t.beneficiaryName : t.remitter) ?? "");
+    const details = foldText(t.details ?? "");
+    return rules.find(({ rule, test, matches }) => {
+      if (!conditionsOk(rule, t)) return false;
+      if (matches) return matches(t);
+      const f = rule.field ?? "any";
+      return (f === "payee" || f === "any") && payee !== "" && test(payee) || (f === "details" || f === "any") && details !== "" && test(details);
+    });
+  }
+
+  // src/core/banks/vcb/service.ts
+  var SERVICE_SUBJECTS = [
+    // `Đổi mật khẩu VCB Digibank/VCB Digibank password change`, образец 27.11.2026
+    { match: "doi mat khau vcb digibank", what: "смена пароля Digibank" },
+    { match: "vcb digibank password change", what: "смена пароля Digibank" }
+  ];
+  function vcbServiceKind(subject) {
+    const s = foldText(subject);
+    return SERVICE_SUBJECTS.find((x) => s.includes(x.match))?.what ?? null;
+  }
+
   // src/core/receipts/grab/e-receipt.ts
   var MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
   var monthIndex = (name) => MONTHS.indexOf(name.slice(0, 3).toLowerCase());
@@ -387,7 +459,10 @@ var ZenApp = (() => {
     if (address(msg.from) !== VCB_SENDER) return { status: "quarantine", reason: "чужой отправитель", auth };
     if (!isTrusted(auth)) return { status: "quarantine", reason: "не прошла проверка DKIM/DMARC", auth };
     const r = parseTransferReceipt(msg.html, { gmailMessageId: msg.id, auth, ownAccounts });
-    return r.ok ? { status: "parsed", txn: r.txn } : { status: "unparsed", reason: r.error, auth };
+    if (r.ok) return { status: "parsed", txn: r.txn };
+    const service = vcbServiceKind(msg.subject);
+    if (service) return { status: "skip", reason: `служебное письмо: ${service}`, auth };
+    return { status: "unparsed", reason: r.error, auth };
   }
   var GRAB_SENDER = "no-reply@grab.com";
   var GRAB_ORG_DOMAIN = "grab.com";
@@ -406,67 +481,6 @@ var ZenApp = (() => {
     if (o.status !== "parsed") return `${o.status} msg=${id} причина: ${o.reason} (${authStr(o.auth)})`;
     const t = o.txn;
     return `parsed msg=${id} order=${t.orderNumber} ${t.occurredAtLocal} ${t.amount} ${t.currency} fee=${t.feeAmount} kind=${t.kind} debit=${maskAccount(t.debitAccount)} credit=${maskAccount(t.creditAccount)} (${authStr(t.auth)})`;
-  }
-
-  // src/core/zen/rules.ts
-  function foldText(s) {
-    return s.normalize("NFD").replace(/\p{M}/gu, "").replace(/[đĐ]/g, "d").toLowerCase().replace(/\s+/g, " ").trim();
-  }
-  var tagKey = (title) => title.trim().toLowerCase();
-  function compileRules(rules, tagsByTitle) {
-    const out = [];
-    const errors = [];
-    rules.forEach((rule, i) => {
-      const where = `правило ${i + 1} (${rule.match ?? "?"})`;
-      if (!rule || typeof rule.match !== "string" || !rule.match.trim() || typeof rule.tag !== "string" && rule.tag !== null) {
-        errors.push(`${where}: нужны поля match и tag`);
-        return;
-      }
-      const tagId = rule.tag === null ? null : tagsByTitle[tagKey(rule.tag)];
-      if (tagId === void 0) {
-        errors.push(`${where}: нет категории «${rule.tag}» в Дзен-мани`);
-        return;
-      }
-      let test;
-      const re = /^\/(.+)\/$/.exec(rule.match);
-      if (re) {
-        try {
-          const rx = new RegExp(re[1], "i");
-          test = (s) => rx.test(s);
-        } catch {
-          errors.push(`${where}: неверная регулярка`);
-          return;
-        }
-      } else {
-        const needle = foldText(rule.match);
-        test = (s) => s.includes(needle);
-      }
-      out.push({ rule, tagId, test });
-    });
-    return { rules: out, errors };
-  }
-  var BUSINESS = /(^| )(ho kinh doanh|hkd|cong ty|cty|ct cp|ctcp|tnhh|jsc|shop|store|mart|market|tiem|nha thuoc|nha hang|quan|food|cafe|coffee|momo|payoo|baokim|vnpay|evn|vms)( |$)|_/;
-  function looksLikePerson(name) {
-    const n = foldText(name ?? "");
-    return n !== "" && !BUSINESS.test(n);
-  }
-  function conditionsOk(rule, t) {
-    if (rule.amountMin !== void 0 && t.amount < rule.amountMin) return false;
-    if (rule.amountMax !== void 0 && t.amount >= rule.amountMax) return false;
-    if (rule.multipleOf !== void 0 && t.amount % rule.multipleOf !== 0) return false;
-    if (rule.person && !(t.kind === "expense" && looksLikePerson(t.beneficiaryName))) return false;
-    return true;
-  }
-  function findRule(t, rules) {
-    if (t.kind !== "expense" && t.kind !== "income") return void 0;
-    const payee = foldText((t.kind === "expense" ? t.beneficiaryName : t.remitter) ?? "");
-    const details = foldText(t.details ?? "");
-    return rules.find(({ rule, test, matches }) => {
-      if (!conditionsOk(rule, t)) return false;
-      if (matches) return matches(t);
-      const f = rule.field ?? "any";
-      return (f === "payee" || f === "any") && payee !== "" && test(payee) || (f === "details" || f === "any") && details !== "" && test(details);
-    });
   }
 
   // src/core/zen/evidence.ts
@@ -1357,6 +1371,8 @@ var ZenApp = (() => {
     inbox: "zen/inbox",
     done: "zen/done",
     // записано в Дзен-мани (или уже было записано)
+    skip: "zen/skip",
+    // служебное письмо банка без операции (смена пароля и т. п.)
     dryrun: "zen/dryrun",
     // готово к записи, но режим dry-run
     duplicate: "zen/duplicate",
@@ -1367,8 +1383,8 @@ var ZenApp = (() => {
     // не прошла проверка отправителя
     error: "zen/error"
   };
-  var RANK = ["done", "dryrun", "duplicate", "unparsed", "quarantine", "error"];
-  var FINAL = /* @__PURE__ */ new Set(["done", "duplicate", "quarantine"]);
+  var RANK = ["skip", "done", "dryrun", "duplicate", "unparsed", "quarantine", "error"];
+  var FINAL = /* @__PURE__ */ new Set(["done", "skip", "duplicate", "quarantine"]);
   var R = {
     pending: "zen/receipt",
     done: "zen/receipt-done",
@@ -1617,7 +1633,7 @@ var ZenApp = (() => {
               console.log(`${tag} skip msg=${id}: уже обработано`);
               continue;
             }
-            const out = processEmail({ id, from: m.getFrom(), html: m.getBody(), raw: m.getRawContent() }, own);
+            const out = processEmail({ id, from: m.getFrom(), subject: m.getSubject(), html: m.getBody(), raw: m.getRawContent() }, own);
             if (seenSet.has(id) && !(out.status === "parsed" && redo.has(out.txn.orderNumber))) {
               console.log(`${tag} skip msg=${id}: уже обработано`);
               continue;
@@ -1736,7 +1752,7 @@ var ZenApp = (() => {
       }
       const events = [];
       for (const m of msgs) {
-        if (!m.result || m.result === "done" && !m.created) continue;
+        if (!m.result || m.result === "skip" || m.result === "done" && !m.created) continue;
         const kind = m.result === "done" ? "written" : m.result;
         events.push({ kind, msgId: m.id, line: m.line, reason: m.reason });
       }

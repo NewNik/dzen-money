@@ -44,6 +44,7 @@ import {
 const L = {
   inbox: 'zen/inbox',
   done: 'zen/done', // записано в Дзен-мани (или уже было записано)
+  skip: 'zen/skip', // служебное письмо банка без операции (смена пароля и т. п.)
   dryrun: 'zen/dryrun', // готово к записи, но режим dry-run
   duplicate: 'zen/duplicate', // похоже на операцию, внесённую вручную, — не записано
   unparsed: 'zen/unparsed', // письмо или счёт не распознаны
@@ -51,9 +52,10 @@ const L = {
   error: 'zen/error',
 } as const;
 type Result = Exclude<keyof typeof L, 'inbox'>;
-const RANK: Result[] = ['done', 'dryrun', 'duplicate', 'unparsed', 'quarantine', 'error'];
+// Худший итог в треде определяет ярлык. skip — лучше done: служебное письмо не прячет записанную операцию того же треда.
+const RANK: Result[] = ['skip', 'done', 'dryrun', 'duplicate', 'unparsed', 'quarantine', 'error'];
 /** Итоги, после которых письмо больше не трогаем. Остальные можно разобрать повторно, вернув zen/inbox. */
-const FINAL: ReadonlySet<Result> = new Set<Result>(['done', 'duplicate', 'quarantine']);
+const FINAL: ReadonlySet<Result> = new Set<Result>(['done', 'skip', 'duplicate', 'quarantine']);
 
 // Чеки (подтверждения): ждут свою операцию под ярлыком zen/receipt.
 const R = {
@@ -390,7 +392,7 @@ export function run(): void {
             console.log(`${tag} skip msg=${id}: уже обработано`);
             continue;
           }
-          const out = processEmail({ id, from: m.getFrom(), html: m.getBody(), raw: m.getRawContent() }, own);
+          const out = processEmail({ id, from: m.getFrom(), subject: m.getSubject(), html: m.getBody(), raw: m.getRawContent() }, own);
           // При непустом REDO обработанные письма разбираются, но идут дальше только номера из REDO.
           if (seenSet.has(id) && !(out.status === 'parsed' && redo.has(out.txn.orderNumber))) {
             console.log(`${tag} skip msg=${id}: уже обработано`);
@@ -523,7 +525,8 @@ export function run(): void {
     // --- статистика и Telegram ---
     const events: MsgEvent[] = [];
     for (const m of msgs) {
-      if (!m.result || (m.result === 'done' && !m.created)) continue; // «уже было записано» — не событие
+      // «уже было записано» и служебные письма — не события
+      if (!m.result || m.result === 'skip' || (m.result === 'done' && !m.created)) continue;
       const kind: EventKind = m.result === 'done' ? 'written' : m.result;
       events.push({ kind, msgId: m.id, line: m.line, reason: m.reason });
     }

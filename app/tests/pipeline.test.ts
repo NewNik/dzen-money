@@ -9,6 +9,9 @@ import { formatLog, maskAccount, processEmail } from '../src/core/pipeline';
 const ORG = 'vietcombank.com.vn';
 const html = readFileSync(join(__dirname, '../fixtures/vcb/transfer_receipt/01-two-column.html'), 'utf8');
 const FROM = 'VCB Digibank <VCBDigibank@info.vietcombank.com.vn>';
+const SUBJECT = 'Biên lai chuyển tiền qua tài khoản';
+const PASSWORD_SUBJECT = 'Đổi mật khẩu VCB Digibank/VCB Digibank password change';
+const passwordHtml = readFileSync(join(__dirname, '../fixtures/vcb/service/01-password-change.html'), 'utf8');
 
 const AR_OK =
   'Authentication-Results: mx.google.com;\r\n' +
@@ -54,7 +57,7 @@ describe('Authentication-Results', () => {
 describe('processEmail', () => {
   const own = ['0000000000'];
   it('разобрано', () => {
-    const o = processEmail({ id: 'm1', from: FROM, html, raw: raw(AR_OK) }, own);
+    const o = processEmail({ id: 'm1', subject: SUBJECT, from: FROM, html, raw: raw(AR_OK) }, own);
     expect(o.status).toBe('parsed');
     const line = formatLog('m1', o);
     expect(line).toContain('74000 VND');
@@ -62,16 +65,37 @@ describe('processEmail', () => {
     expect(line).not.toMatch(/(debit|credit)=\d|111111111111|TEST/);
   });
   it('чужой отправитель → карантин', () => {
-    const o = processEmail({ id: 'm1', from: 'VCB <x@evil.example>', html, raw: raw(AR_OK) }, own);
+    const o = processEmail({ id: 'm1', subject: SUBJECT, from: 'VCB <x@evil.example>', html, raw: raw(AR_OK) }, own);
     expect(o).toMatchObject({ status: 'quarantine', reason: 'чужой отправитель' });
   });
   it('нет DKIM → карантин', () => {
-    expect(processEmail({ id: 'm1', from: FROM, html, raw: raw('') }, own).status).toBe('quarantine');
+    expect(processEmail({ id: 'm1', subject: SUBJECT, from: FROM, html, raw: raw('') }, own).status).toBe('quarantine');
   });
   it('неизвестный формат → unparsed', () => {
-    const o = processEmail({ id: 'm1', from: FROM, html: '<p>Thông báo</p>', raw: raw(AR_OK) }, own);
+    const o = processEmail({ id: 'm1', subject: SUBJECT, from: FROM, html: '<p>Thông báo</p>', raw: raw(AR_OK) }, own);
     expect(o.status).toBe('unparsed');
     expect(formatLog('m1', o)).toContain('нет полей');
+  });
+  it('смена пароля (служебное письмо) → skip, без алерта', () => {
+    const o = processEmail({ id: 'm1', subject: PASSWORD_SUBJECT, from: FROM, html: passwordHtml, raw: raw(AR_OK) }, own);
+    expect(o).toMatchObject({ status: 'skip', reason: 'служебное письмо: смена пароля Digibank' });
+    expect(formatLog('m1', o)).toBe('skip msg=m1 причина: служебное письмо: смена пароля Digibank (dkim=pass spf=pass dmarc=pass)');
+  });
+  it('тема без диакритик и в другом регистре — тоже служебное', () => {
+    const o = processEmail({ id: 'm1', subject: 'DOI MAT KHAU VCB DIGIBANK', from: FROM, html: passwordHtml, raw: raw(AR_OK) }, own);
+    expect(o.status).toBe('skip');
+  });
+  it('то же письмо с неизвестной темой → unparsed', () => {
+    const o = processEmail({ id: 'm1', subject: 'Thông báo', from: FROM, html: passwordHtml, raw: raw(AR_OK) }, own);
+    expect(o.status).toBe('unparsed');
+  });
+  it('квитанция под темой служебного письма всё равно разбирается', () => {
+    const o = processEmail({ id: 'm1', subject: PASSWORD_SUBJECT, from: FROM, html, raw: raw(AR_OK) }, own);
+    expect(o.status).toBe('parsed');
+  });
+  it('служебное письмо без DKIM → карантин, а не skip', () => {
+    const o = processEmail({ id: 'm1', subject: PASSWORD_SUBJECT, from: FROM, html: passwordHtml, raw: raw('') }, own);
+    expect(o.status).toBe('quarantine');
   });
   it('maskAccount', () => {
     expect(maskAccount('1234560851')).toBe('****0851');
